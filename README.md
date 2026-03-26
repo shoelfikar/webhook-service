@@ -8,6 +8,8 @@ Repository ini adalah bagian dari Payment Orchestration Gateway dan dipasang seb
 
 Nanti terhubung ke: Kafka.
 
+`DATABASE_URL` harus menunjuk ke database `payment_webhook` dengan user bernama sama. Saat mulai, service menjalankan berkas baru di `migrations/`. Database dan user-nya dibuat oleh `make databases` di payment-platform.
+
 ```bash
 make test
 make lint

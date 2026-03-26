@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"embed"
 	"errors"
 	"log"
 	"net"
@@ -9,11 +10,21 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/shoelfikar/payment-shared/kit/db"
 )
+
+//go:embed migrations
+var migrations embed.FS
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	pool, err := db.Open(ctx, migrations)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer pool.Close()
 	l, err := net.Listen("tcp", ":8080")
 	if err != nil {
 		log.Fatal(err)
