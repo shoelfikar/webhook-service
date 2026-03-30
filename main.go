@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/shoelfikar/payment-shared/kit/db"
+	"github.com/shoelfikar/payment-shared/kit/telemetry"
 )
 
 //go:embed migrations
@@ -20,6 +21,11 @@ var migrations embed.FS
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	flush, err := telemetry.Start(ctx, "webhook-service")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer flush()
 	pool, err := db.Open(ctx, migrations)
 	if err != nil {
 		log.Fatal(err)
