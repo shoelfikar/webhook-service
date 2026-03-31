@@ -2,7 +2,7 @@ module github.com/shoelfikar/webhook-service
 
 go 1.27.5
 
-require github.com/shoelfikar/payment-shared v0.1.1-0.20260327075630-46e1b36dc889
+require github.com/shoelfikar/payment-shared v0.2.0
 
 require (
 	github.com/cenkalti/backoff/v7 v7.0.3 // indirect
