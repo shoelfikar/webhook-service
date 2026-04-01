@@ -7,11 +7,13 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
 	"github.com/shoelfikar/payment-shared/kit/db"
+	"github.com/shoelfikar/payment-shared/kit/events"
 	"github.com/shoelfikar/payment-shared/kit/telemetry"
 )
 
@@ -26,6 +28,10 @@ func main() {
 		log.Fatal(err)
 	}
 	defer flush()
+	token := os.Getenv("XENDIT_WEBHOOK_TOKEN")
+	if token == "" {
+		log.Fatal("XENDIT_WEBHOOK_TOKEN is empty")
+	}
 	pool, err := db.Open(ctx, migrations)
 	if err != nil {
 		log.Fatal(err)
@@ -35,16 +41,22 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := serve(ctx, l); err != nil {
-		log.Fatal(err)
+	stopped := make(chan error, 2)
+	go func() { stopped <- serve(ctx, l, &receiver{db: pool, xenditToken: token}) }()
+	go func() { stopped <- events.Relay(ctx, pool) }()
+	for range cap(stopped) {
+		if err := <-stopped; err != nil {
+			log.Fatal(err)
+		}
 	}
 }
 
 // serve runs until ctx ends, then lets open requests finish.
-func serve(ctx context.Context, l net.Listener) error {
+func serve(ctx context.Context, l net.Listener, s *receiver) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(http.ResponseWriter, *http.Request) {})
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	mux.HandleFunc("POST /webhooks/xendit", s.xendit)
+	srv := &http.Server{Handler: mux, ReadTimeout: 10 * time.Second}
 
 	failed := make(chan error, 1)
 	go func() { failed <- srv.Serve(l) }()
