@@ -15,7 +15,7 @@ func TestServe(t *testing.T) {
 	}
 	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, l) }()
+	go func() { done <- serve(ctx, l, &receiver{}) }()
 
 	res, err := http.Get("http://" + l.Addr().String() + "/healthz")
 	if err != nil {
@@ -43,7 +43,7 @@ func TestServeReportsAFailedListener(t *testing.T) {
 		t.Fatal(err)
 	}
 	l.Close()
-	if serve(t.Context(), l) == nil {
+	if serve(t.Context(), l, &receiver{}) == nil {
 		t.Fatal("a closed listener gave no error")
 	}
 }
