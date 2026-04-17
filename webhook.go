@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -26,7 +28,7 @@ import (
 
 const (
 	maxBody      = 1 << 20
-	maxReference = 255
+	maxID        = 255
 	storeTimeout = 5 * time.Second
 )
 
@@ -34,6 +36,8 @@ type receiver struct {
 	db *pgxpool.Pool
 	// xenditToken must not be empty, or a request without a token would pass.
 	xenditToken string
+	// midtransKey must not be empty either, or anyone could sign a webhook.
+	midtransKey string
 }
 
 // xendit answers 200 as soon as the webhook is stored. It does not look at what
@@ -48,6 +52,59 @@ func (s *receiver) xendit(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
+	var in struct {
+		Event string `json:"event"`
+		Data  struct {
+			ReferenceID string `json:"reference_id"`
+		} `json:"data"`
+	}
+	body, ok := read(ctx, w, r, &in)
+	if !ok {
+		return
+	}
+	e := &providerv1.WebhookReceived{Provider: commonv1.Provider_PROVIDER_XENDIT, ReferenceId: in.Data.ReferenceID, Subject: xenditSubject(in.Event)}
+	s.keep(ctx, w, in.Event, body, e)
+}
+
+// midtrans answers 200 as soon as the webhook is stored. The signature covers
+// the reference, the code and the amount, but neither the status nor the ID of
+// the transaction.
+// https://docs.midtrans.com/docs/https-notification-webhooks
+func (s *receiver) midtrans(w http.ResponseWriter, r *http.Request) {
+	ctx, span := otel.Tracer("webhook-service").Start(r.Context(), r.Pattern)
+	defer span.End()
+	var in struct {
+		ReferenceID   string `json:"order_id"`
+		Code          string `json:"status_code"`
+		Amount        string `json:"gross_amount"`
+		Signature     string `json:"signature_key"`
+		TransactionID string `json:"transaction_id"`
+		Status        string `json:"transaction_status"`
+	}
+	body, ok := read(ctx, w, r, &in)
+	if !ok {
+		return
+	}
+	sum := sha512.Sum512([]byte(in.ReferenceID + in.Code + in.Amount + s.midtransKey))
+	if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(sum[:])), []byte(in.Signature)) != 1 {
+		slog.WarnContext(ctx, "refused a webhook with a wrong signature", "provider", "MIDTRANS")
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	e := &providerv1.WebhookReceived{
+		Provider: commonv1.Provider_PROVIDER_MIDTRANS, ReferenceId: in.ReferenceID, ProviderTransactionId: in.TransactionID,
+		Subject: providerv1.WebhookSubject_WEBHOOK_SUBJECT_PAYMENT,
+	}
+	// Midtrans sends this right after our create, whose answer tells more.
+	if in.Status == "pending" {
+		e.Subject = providerv1.WebhookSubject_WEBHOOK_SUBJECT_UNSPECIFIED
+	}
+	s.keep(ctx, w, in.Status, body, e)
+}
+
+// read returns the body and its JSON in into. If it cannot, it answers the
+// request and returns false.
+func read(ctx context.Context, w http.ResponseWriter, r *http.Request, into any) ([]byte, bool) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
 		slog.WarnContext(ctx, "cannot read a webhook", "err", err)
@@ -56,21 +113,19 @@ func (s *receiver) xendit(w http.ResponseWriter, r *http.Request) {
 			code = http.StatusRequestEntityTooLarge
 		}
 		w.WriteHeader(code)
-		return
+		return nil, false
 	}
-	var in struct {
-		Event string `json:"event"`
-		Data  struct {
-			ReferenceID string `json:"reference_id"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(body, &in); err != nil {
+	if err := json.Unmarshal(body, into); err != nil {
 		slog.WarnContext(ctx, "a webhook is not the JSON that we expect", "err", err)
 		w.WriteHeader(http.StatusBadRequest)
-		return
+		return nil, false
 	}
-	e := &providerv1.WebhookReceived{Provider: commonv1.Provider_PROVIDER_XENDIT, ReferenceId: in.Data.ReferenceID, Subject: xenditSubject(in.Event)}
-	if err := s.store(ctx, in.Event, body, e); err != nil {
+	return body, true
+}
+
+// keep stores the webhook and answers the request.
+func (s *receiver) keep(ctx context.Context, w http.ResponseWriter, event string, body []byte, e *providerv1.WebhookReceived) {
+	if err := s.store(ctx, event, body, e); err != nil {
 		slog.ErrorContext(ctx, "cannot store a webhook", "err", err)
 		// The provider sends it again.
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -108,8 +163,12 @@ func (s *receiver) store(ctx context.Context, event string, body []byte, e *prov
 			return err
 		}
 		// Another answer than 200 would only make the provider send it again.
-		if e.GetSubject() == providerv1.WebhookSubject_WEBHOOK_SUBJECT_UNSPECIFIED || e.GetReferenceId() == "" || len(e.GetReferenceId()) > maxReference {
-			slog.WarnContext(ctx, "webhook is stored but starts nothing", "provider", provider, "event", event, "webhook_id", id)
+		if e.GetSubject() == providerv1.WebhookSubject_WEBHOOK_SUBJECT_UNSPECIFIED || e.GetReferenceId() == "" || max(len(e.GetReferenceId()), len(e.GetProviderTransactionId())) > maxID {
+			level := slog.LevelWarn
+			if event == "pending" {
+				level = slog.LevelInfo // every payment at Midtrans has one
+			}
+			slog.Log(ctx, level, "webhook is stored but starts nothing", "provider", provider, "event", event, "webhook_id", id)
 			return nil
 		}
 		e.EventId, e.ReceivedAt = id, timestamppb.New(received)
