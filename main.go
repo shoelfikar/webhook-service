@@ -42,7 +42,9 @@ func main() {
 		log.Fatal(err)
 	}
 	stopped := make(chan error, 2)
-	go func() { stopped <- serve(ctx, l, &receiver{db: pool, xenditToken: token}) }()
+	go func() {
+		stopped <- serve(ctx, l, &receiver{db: pool, xenditToken: token, midtransKey: os.Getenv("MIDTRANS_SIGNATURE_KEY")})
+	}()
 	go func() { stopped <- events.Relay(ctx, pool) }()
 	for range cap(stopped) {
 		if err := <-stopped; err != nil {
@@ -56,6 +58,9 @@ func serve(ctx context.Context, l net.Listener, s *receiver) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(http.ResponseWriter, *http.Request) {})
 	mux.HandleFunc("POST /webhooks/xendit", s.xendit)
+	if s.midtransKey != "" {
+		mux.HandleFunc("POST /webhooks/midtrans", s.midtrans)
+	}
 	srv := &http.Server{Handler: mux, ReadTimeout: 10 * time.Second}
 
 	failed := make(chan error, 1)

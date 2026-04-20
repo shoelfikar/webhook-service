@@ -112,8 +112,8 @@ github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec h1:W09IVJc94
 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec/go.mod h1:qqbHyh8v60DhA7CoWK5oRCqLrMHRGoxYCSS9EjAz6Eo=
 github.com/shirou/gopsutil/v4 v4.26.6 h1:Mzr/npDtQC/xpeEuQKHZt8Zo9CmPvhTj8nkR8w5TLDs=
 github.com/shirou/gopsutil/v4 v4.26.6/go.mod h1:LZ6ewCSkBqUpvSOf+LsTGnRinC6iaNUNMGBtDkJBaLQ=
-github.com/shoelfikar/payment-shared v0.3.0 h1:SMVrbFPPFnIRfNYQUq7Es1teoXuiv8hyHv3Ffu3rfd0=
-github.com/shoelfikar/payment-shared v0.3.0/go.mod h1:Xs938f8CXBzi2tI3wYeuGgb9z3RpJZPi5YOcyKVyr5Q=
+github.com/shoelfikar/payment-shared v0.3.1-0.20260417063045-d9c5154cb220 h1:G56FPATezI6f3xkpxtBMqPkZ3LWZgiw4D97+8mWiwMM=
+github.com/shoelfikar/payment-shared v0.3.1-0.20260417063045-d9c5154cb220/go.mod h1:Xs938f8CXBzi2tI3wYeuGgb9z3RpJZPi5YOcyKVyr5Q=
 github.com/sirupsen/logrus v1.10.2 h1:G2SED73/qrAu6YwbdxOD6peLkCBI3z7L+ykJFTXJBBo=
 github.com/sirupsen/logrus v1.10.2/go.mod h1:SLEg8TqYulVKKfIGHldVp2K2aYz2DKSVBq4g/H5bR7Q=
 github.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=
