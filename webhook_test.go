@@ -47,7 +47,8 @@ func start(t *testing.T, pool *pgxpool.Pool) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() { _ = serve(t.Context(), l, &receiver{db: pool, xenditToken: token, midtransKey: midtransKey}) }()
+	s := &receiver{db: pool, xenditToken: token, midtransKey: midtransKey, doku: testDoku(t)}
+	go func() { _ = serve(t.Context(), l, s) }()
 	return "http://" + l.Addr().String() + "/webhooks/xendit"
 }
 
@@ -237,6 +238,59 @@ func TestWebhooks(t *testing.T) {
 		}
 	})
 
+	t.Run("a DOKU webhook becomes one event", func(t *testing.T) {
+		clean(t)
+		base := strings.TrimSuffix(url, "/webhooks/xendit")
+		doku := func(body string) {
+			t.Helper()
+			code, answer := send(t, base+"/webhooks/doku", body, dokuSign("/webhooks/doku", getToken(t, base), body))
+			if code != 200 || answer != `{"responseCode":"2000000","responseMessage":"Successful"}` {
+				t.Errorf("got %d %s for %.80s", code, answer, body)
+			}
+		}
+		const refund = `"refundNo":"doku-2","partnerRefundNo":"refund-1","refundAmount":{"value":"1000.00","currency":"IDR"},`
+		events := 0
+		for _, tt := range []struct {
+			name, body, reference, transaction, event string
+			subject                                   providerv1.WebhookSubject
+		}{
+			{"VA", dokuVA("ref-va", "key1"), "ref-va", "key1", "paid", providerv1.WebhookSubject_WEBHOOK_SUBJECT_PAYMENT},
+			{"E37 VA with the same reference", dokuVA("ref-va", "key2"), "ref-va", "key2", "paid", providerv1.WebhookSubject_WEBHOOK_SUBJECT_PAYMENT},
+			{"wallet", dokuWallet("ref-w", "key3", "00", ""), "ref-w", "key3", "00", providerv1.WebhookSubject_WEBHOOK_SUBJECT_PAYMENT},
+			{"failed wallet", dokuWallet("ref-f", "key4", "06", ""), "ref-f", "key4", "06", providerv1.WebhookSubject_WEBHOOK_SUBJECT_PAYMENT},
+			{"E52 refund", dokuWallet("ref-w", "key3", "00", refund), "refund-1", "key3", "refund 00", providerv1.WebhookSubject_WEBHOOK_SUBJECT_REFUND},
+		} {
+			for range 2 { // E45
+				doku(tt.body)
+			}
+			events++
+			stored(t, events, events)
+			var event string
+			var value []byte
+			if err := pool.QueryRow(t.Context(), `SELECT event, value FROM outbox o JOIN webhooks w ON w.id::text = event_id ORDER BY o.id DESC LIMIT 1`).Scan(&event, &value); err != nil {
+				t.Fatal(err)
+			}
+			var got providerv1.WebhookReceived
+			if err := proto.Unmarshal(value, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.GetProvider() != commonv1.Provider_PROVIDER_DOKU || got.GetReferenceId() != tt.reference || got.GetProviderTransactionId() != tt.transaction ||
+				got.GetSubject() != tt.subject || event != tt.event {
+				t.Errorf("%s: event %q = %v", tt.name, event, &got)
+			}
+		}
+		// The second is a refund that was not made here.
+		for i, body := range []string{`{}`, dokuWallet("ref-w", "key3", "00", `"refundNo":"doku-3",`), dokuVA("", "key5")} {
+			doku(body)
+			stored(t, events+i+1, events)
+		}
+		const broken = `{"trxId":"ref-va"`
+		if code, _ := send(t, base+"/webhooks/doku", broken, dokuSign("/webhooks/doku", getToken(t, base), broken)); code != 400 {
+			t.Errorf("broken JSON: got %d", code)
+		}
+		stored(t, events+3, events)
+	})
+
 	t.Run("a broken webhook is refused", func(t *testing.T) {
 		clean(t)
 		if code := post(t, url, `{"event":`, token); code != 400 {
@@ -293,7 +347,13 @@ func TestNoDatabase(t *testing.T) {
 	if code := post(t, midtrans, `{"signature_key":"sent-signature"}`); code != 401 {
 		t.Errorf("Midtrans: got %d", code)
 	}
-	for _, secret := range []string{token, "sent-token", "hidden", "payment_request_id", midtransKey, "sent-signature", "51791826801297381755084"} {
+	base := strings.TrimSuffix(url, "/webhooks/xendit")
+	access := getToken(t, base)
+	for _, reference := range []string{"ref", "changed"} {
+		send(t, base+"/webhooks/doku", dokuVA(reference, "key1"), dokuSign("/webhooks/doku", access, dokuVA("ref", "key1")))
+	}
+	send(t, base+"/webhooks/doku/token", `{}`, map[string]string{"X-SIGNATURE": "sent-signature"})
+	for _, secret := range []string{dokuSecret, access, "1900890000211738", token, "sent-token", "hidden", "payment_request_id", midtransKey, "sent-signature", "51791826801297381755084"} {
 		if strings.Contains(logs.String(), secret) {
 			t.Errorf("the log has %q", secret)
 		}

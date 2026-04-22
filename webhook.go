@@ -38,6 +38,7 @@ type receiver struct {
 	xenditToken string
 	// midtransKey must not be empty either, or anyone could sign a webhook.
 	midtransKey string
+	doku        *dokuKeys
 }
 
 // xendit answers 200 as soon as the webhook is stored. It does not look at what
@@ -58,8 +59,8 @@ func (s *receiver) xendit(w http.ResponseWriter, r *http.Request) {
 			ReferenceID string `json:"reference_id"`
 		} `json:"data"`
 	}
-	body, ok := read(ctx, w, r, &in)
-	if !ok {
+	body, ok := read(ctx, w, r)
+	if !ok || !parse(ctx, w, body, &in) {
 		return
 	}
 	e := &providerv1.WebhookReceived{Provider: commonv1.Provider_PROVIDER_XENDIT, ReferenceId: in.Data.ReferenceID, Subject: xenditSubject(in.Event)}
@@ -81,8 +82,8 @@ func (s *receiver) midtrans(w http.ResponseWriter, r *http.Request) {
 		TransactionID string `json:"transaction_id"`
 		Status        string `json:"transaction_status"`
 	}
-	body, ok := read(ctx, w, r, &in)
-	if !ok {
+	body, ok := read(ctx, w, r)
+	if !ok || !parse(ctx, w, body, &in) {
 		return
 	}
 	sum := sha512.Sum512([]byte(in.ReferenceID + in.Code + in.Amount + s.midtransKey))
@@ -102,9 +103,8 @@ func (s *receiver) midtrans(w http.ResponseWriter, r *http.Request) {
 	s.keep(ctx, w, in.Status, body, e)
 }
 
-// read returns the body and its JSON in into. If it cannot, it answers the
-// request and returns false.
-func read(ctx context.Context, w http.ResponseWriter, r *http.Request, into any) ([]byte, bool) {
+// read returns the body. If it cannot, it answers the request and returns false.
+func read(ctx context.Context, w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
 		slog.WarnContext(ctx, "cannot read a webhook", "err", err)
@@ -115,21 +115,30 @@ func read(ctx context.Context, w http.ResponseWriter, r *http.Request, into any)
 		w.WriteHeader(code)
 		return nil, false
 	}
-	if err := json.Unmarshal(body, into); err != nil {
-		slog.WarnContext(ctx, "a webhook is not the JSON that we expect", "err", err)
-		w.WriteHeader(http.StatusBadRequest)
-		return nil, false
-	}
 	return body, true
 }
 
-// keep stores the webhook and answers the request.
-func (s *receiver) keep(ctx context.Context, w http.ResponseWriter, event string, body []byte, e *providerv1.WebhookReceived) {
-	if err := s.store(ctx, event, body, e); err != nil {
+// parse puts the JSON of a webhook in into. If it cannot, it answers the request
+// and returns false.
+func parse(ctx context.Context, w http.ResponseWriter, body []byte, into any) bool {
+	err := json.Unmarshal(body, into)
+	if err != nil {
+		slog.WarnContext(ctx, "a webhook is not the JSON that we expect", "err", err)
+		w.WriteHeader(http.StatusBadRequest)
+	}
+	return err == nil
+}
+
+// keep stores the webhook. If it cannot, it answers the request and returns
+// false.
+func (s *receiver) keep(ctx context.Context, w http.ResponseWriter, event string, body []byte, e *providerv1.WebhookReceived) bool {
+	err := s.store(ctx, event, body, e)
+	if err != nil {
 		slog.ErrorContext(ctx, "cannot store a webhook", "err", err)
 		// The provider sends it again.
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}
+	return err == nil
 }
 
 func xenditSubject(event string) providerv1.WebhookSubject {
