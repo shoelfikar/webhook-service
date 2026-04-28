@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha512"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -22,11 +24,22 @@ import (
 	"github.com/shoelfikar/payment-shared/kit/events"
 )
 
-const token = "the-right-token"
+const (
+	token       = "the-right-token"
+	midtransKey = "the-right-key"
+)
 
 // webhook has the shape of a real one from the Xendit sandbox.
 func webhook(event, reference string) string {
 	return `{"created":"2026-12-27T09:10:58.849Z","business_id":"b","event":"` + event + `","api_version":"v3","data":{"payment_id":"py-1","reference_id":"` + reference + `","payment_request_id":"pr-1","request_amount":10000,"channel_code":"QRIS","status":"SUCCEEDED"}}`
+}
+
+// notice has the shape of a real one from the Midtrans sandbox. The signature
+// is of this reference, code and amount.
+func notice(reference, code, amount, transaction, status string) string {
+	sum := sha512.Sum512([]byte(reference + code + amount + midtransKey))
+	return fmt.Sprintf(`{"va_numbers":[{"va_number":"51791826801297381755084","bank":"bca"}],"transaction_time":"2026-12-27 15:47:01","transaction_status":%q,"transaction_id":%q,"status_message":"midtrans payment notification","status_code":%q,"signature_key":"%x","payment_type":"bank_transfer","order_id":%q,"gross_amount":%q,"currency":"IDR"}`,
+		status, transaction, code, sum, reference, amount)
 }
 
 func start(t *testing.T, pool *pgxpool.Pool) string {
@@ -34,7 +47,8 @@ func start(t *testing.T, pool *pgxpool.Pool) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() { _ = serve(t.Context(), l, &receiver{db: pool, xenditToken: token}) }()
+	s := &receiver{db: pool, xenditToken: token, midtransKey: midtransKey, doku: testDoku(t)}
+	go func() { _ = serve(t.Context(), l, s) }()
 	return "http://" + l.Addr().String() + "/webhooks/xendit"
 }
 
@@ -156,6 +170,127 @@ func TestWebhooks(t *testing.T) {
 		stored(t, 4, 0)
 	})
 
+	midtrans := strings.TrimSuffix(url, "xendit") + "midtrans"
+	t.Run("E40 a Midtrans webhook with a wrong signature stores nothing", func(t *testing.T) {
+		clean(t)
+		good := notice("ref", "200", "10000.00", "tx-1", "settlement")
+		signature := good[strings.Index(good, `"signature_key":"`)+17:][:128]
+		for name, change := range map[string][2]string{
+			"reference":       {`"order_id":"ref"`, `"order_id":"ref2"`},
+			"code":            {`"status_code":"200"`, `"status_code":"201"`},
+			"amount":          {"10000.00", "1.00"},
+			"signature":       {signature, strings.Repeat("0", 128)},
+			"empty signature": {signature, ""},
+			"no signature":    {"signature_key", "other"},
+			"part of it":      {signature, signature[:64]},
+			"second key":      {`"currency"`, `"order_id":"ref2","currency"`},
+		} {
+			body := strings.Replace(good, change[0], change[1], 1)
+			if body == good {
+				t.Fatalf("%s: nothing changed", name)
+			}
+			if code := post(t, midtrans, body); code != 401 {
+				t.Errorf("%s: got %d", name, code)
+			}
+		}
+		if code := post(t, midtrans, `{}`, token); code != 401 {
+			t.Errorf("the token of Xendit: got %d", code)
+		}
+		if code := post(t, midtrans, `{"order_id":`); code != 400 {
+			t.Errorf("broken JSON: got %d", code)
+		}
+		stored(t, 0, 0)
+	})
+
+	t.Run("a Midtrans webhook becomes one event", func(t *testing.T) {
+		clean(t)
+		// E37: the same reference can have two payments.
+		for i, transaction := range []string{"tx-1", "tx-2"} {
+			body := notice("ref", "200", "10000.00", transaction, "settlement")
+			for range 2 {
+				if code := post(t, midtrans, body); code != 200 {
+					t.Fatalf("got %d", code)
+				}
+			}
+			stored(t, i+1, i+1)
+			var value []byte
+			if err := pool.QueryRow(t.Context(), `SELECT value FROM outbox WHERE key = 'ref' ORDER BY id DESC LIMIT 1`).Scan(&value); err != nil {
+				t.Fatal(err)
+			}
+			var got providerv1.WebhookReceived
+			if err := proto.Unmarshal(value, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.GetProvider() != commonv1.Provider_PROVIDER_MIDTRANS || got.GetReferenceId() != "ref" || got.GetProviderTransactionId() != transaction ||
+				got.GetSubject() != providerv1.WebhookSubject_WEBHOOK_SUBJECT_PAYMENT {
+				t.Errorf("event = %v", &got)
+			}
+		}
+		for i, body := range []string{
+			notice("ref", "201", "10000.00", "tx-1", "pending"),
+			notice("", "200", "10000.00", "tx-1", "settlement"),
+			notice("ref", "200", "10000.00", strings.Repeat("x", 256), "settlement"),
+		} {
+			if code := post(t, midtrans, body); code != 200 {
+				t.Errorf("got %d for %.80s", code, body)
+			}
+			stored(t, 3+i, 2)
+		}
+	})
+
+	t.Run("a DOKU webhook becomes one event", func(t *testing.T) {
+		clean(t)
+		base := strings.TrimSuffix(url, "/webhooks/xendit")
+		doku := func(body string) {
+			t.Helper()
+			code, answer := send(t, base+"/webhooks/doku", body, dokuSign("/webhooks/doku", getToken(t, base), body))
+			if code != 200 || answer != `{"responseCode":"2000000","responseMessage":"Successful"}` {
+				t.Errorf("got %d %s for %.80s", code, answer, body)
+			}
+		}
+		const refund = `"refundNo":"doku-2","partnerRefundNo":"refund-1","refundAmount":{"value":"1000.00","currency":"IDR"},`
+		events := 0
+		for _, tt := range []struct {
+			name, body, reference, transaction, event string
+			subject                                   providerv1.WebhookSubject
+		}{
+			{"VA", dokuVA("ref-va", "key1"), "ref-va", "key1", "paid", providerv1.WebhookSubject_WEBHOOK_SUBJECT_PAYMENT},
+			{"E37 VA with the same reference", dokuVA("ref-va", "key2"), "ref-va", "key2", "paid", providerv1.WebhookSubject_WEBHOOK_SUBJECT_PAYMENT},
+			{"wallet", dokuWallet("ref-w", "key3", "00", ""), "ref-w", "key3", "00", providerv1.WebhookSubject_WEBHOOK_SUBJECT_PAYMENT},
+			{"failed wallet", dokuWallet("ref-f", "key4", "06", ""), "ref-f", "key4", "06", providerv1.WebhookSubject_WEBHOOK_SUBJECT_PAYMENT},
+			{"E52 refund", dokuWallet("ref-w", "key3", "00", refund), "refund-1", "key3", "refund 00", providerv1.WebhookSubject_WEBHOOK_SUBJECT_REFUND},
+		} {
+			for range 2 { // E45
+				doku(tt.body)
+			}
+			events++
+			stored(t, events, events)
+			var event string
+			var value []byte
+			if err := pool.QueryRow(t.Context(), `SELECT event, value FROM outbox o JOIN webhooks w ON w.id::text = event_id ORDER BY o.id DESC LIMIT 1`).Scan(&event, &value); err != nil {
+				t.Fatal(err)
+			}
+			var got providerv1.WebhookReceived
+			if err := proto.Unmarshal(value, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.GetProvider() != commonv1.Provider_PROVIDER_DOKU || got.GetReferenceId() != tt.reference || got.GetProviderTransactionId() != tt.transaction ||
+				got.GetSubject() != tt.subject || event != tt.event {
+				t.Errorf("%s: event %q = %v", tt.name, event, &got)
+			}
+		}
+		// The second is a refund that was not made here.
+		for i, body := range []string{`{}`, dokuWallet("ref-w", "key3", "00", `"refundNo":"doku-3",`), dokuVA("", "key5")} {
+			doku(body)
+			stored(t, events+i+1, events)
+		}
+		const broken = `{"trxId":"ref-va"`
+		if code, _ := send(t, base+"/webhooks/doku", broken, dokuSign("/webhooks/doku", getToken(t, base), broken)); code != 400 {
+			t.Errorf("broken JSON: got %d", code)
+		}
+		stored(t, events+3, events)
+	})
+
 	t.Run("a broken webhook is refused", func(t *testing.T) {
 		clean(t)
 		if code := post(t, url, `{"event":`, token); code != 400 {
@@ -205,7 +340,20 @@ func TestNoDatabase(t *testing.T) {
 	if code := post(t, url, webhook("payment.capture", "ref"), "sent-token"); code != 401 {
 		t.Errorf("got %d", code)
 	}
-	for _, secret := range []string{token, "sent-token", "hidden", "payment_request_id"} {
+	midtrans := strings.TrimSuffix(url, "xendit") + "midtrans"
+	if code := post(t, midtrans, notice("ref", "200", "10000.00", "tx-1", "settlement")); code != 503 { // E41
+		t.Errorf("Midtrans: got %d", code)
+	}
+	if code := post(t, midtrans, `{"signature_key":"sent-signature"}`); code != 401 {
+		t.Errorf("Midtrans: got %d", code)
+	}
+	base := strings.TrimSuffix(url, "/webhooks/xendit")
+	access := getToken(t, base)
+	for _, reference := range []string{"ref", "changed"} {
+		send(t, base+"/webhooks/doku", dokuVA(reference, "key1"), dokuSign("/webhooks/doku", access, dokuVA("ref", "key1")))
+	}
+	send(t, base+"/webhooks/doku/token", `{}`, map[string]string{"X-SIGNATURE": "sent-signature"})
+	for _, secret := range []string{dokuSecret, access, "1900890000211738", token, "sent-token", "hidden", "payment_request_id", midtransKey, "sent-signature", "51791826801297381755084"} {
 		if strings.Contains(logs.String(), secret) {
 			t.Errorf("the log has %q", secret)
 		}
@@ -220,6 +368,18 @@ func TestNoDatabase(t *testing.T) {
 		if res.StatusCode != want {
 			t.Errorf("GET %s: got %d", path, res.StatusCode)
 		}
+	}
+}
+
+// Without a key, everybody could sign a webhook.
+func TestNoMidtransKey(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = serve(t.Context(), l, &receiver{xenditToken: token}) }()
+	if code := post(t, "http://"+l.Addr().String()+"/webhooks/midtrans", `{}`); code != 404 {
+		t.Errorf("got %d", code)
 	}
 }
 

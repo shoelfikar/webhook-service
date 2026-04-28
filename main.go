@@ -32,6 +32,10 @@ func main() {
 	if token == "" {
 		log.Fatal("XENDIT_WEBHOOK_TOKEN is empty")
 	}
+	doku, err := newDokuKeys(os.Getenv("DOKU_CLIENT_ID"), os.Getenv("DOKU_SECRET_KEY"), os.Getenv("DOKU_PUBLIC_KEY"))
+	if err != nil {
+		log.Fatal(err)
+	}
 	pool, err := db.Open(ctx, migrations)
 	if err != nil {
 		log.Fatal(err)
@@ -42,7 +46,9 @@ func main() {
 		log.Fatal(err)
 	}
 	stopped := make(chan error, 2)
-	go func() { stopped <- serve(ctx, l, &receiver{db: pool, xenditToken: token}) }()
+	go func() {
+		stopped <- serve(ctx, l, &receiver{db: pool, xenditToken: token, midtransKey: os.Getenv("MIDTRANS_SIGNATURE_KEY"), doku: doku})
+	}()
 	go func() { stopped <- events.Relay(ctx, pool) }()
 	for range cap(stopped) {
 		if err := <-stopped; err != nil {
@@ -56,6 +62,13 @@ func serve(ctx context.Context, l net.Listener, s *receiver) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(http.ResponseWriter, *http.Request) {})
 	mux.HandleFunc("POST /webhooks/xendit", s.xendit)
+	if s.midtransKey != "" {
+		mux.HandleFunc("POST /webhooks/midtrans", s.midtrans)
+	}
+	if s.doku != nil {
+		mux.HandleFunc("POST /webhooks/doku", s.dokuWebhook)
+		mux.HandleFunc("POST /webhooks/doku/token", s.dokuToken)
+	}
 	srv := &http.Server{Handler: mux, ReadTimeout: 10 * time.Second}
 
 	failed := make(chan error, 1)
